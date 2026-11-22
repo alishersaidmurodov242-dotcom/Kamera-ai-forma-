@@ -1,0 +1,47 @@
+# Bu faylni config.yaml nomi bilan nusxalang va o'z ma'lumotlaringizni yozing.
+# config.yaml git ga tushmaydi (parol saqlanadi).
+
+cameras:
+  - name: Xonamiz
+    ip: 192.168.1.64        # SADP dasturi orqali topiladi (oldida 0 yozmang: 10.10.10.9)
+    port: 554               # RTSP porti (8000 emas!)
+    user: admin
+    password: "PAROL"
+    channel: 101            # 101 = asosiy oqim (1080p), 102 = kichik oqim
+  # - name: kirish_2
+  #   ip: 192.168.1.65
+  #   port: 554
+  #   user: admin
+  #   password: "PAROL"
+  #   channel: 101
+
+detector:
+  model: yolo11n.pt         # birinchi ishga tushganda o'zi yuklab olinadi
+  imgsz: 640
+  conf: 0.5
+  device: cpu
+
+collect:
+  out_dir: dataset/raw
+  save_every_sec: 2.0       # bitta odamdan necha soniyada bir rasm olinadi
+  max_per_person: 5         # bitta odamdan eng ko'pi bilan nechta rasm
+  min_box_height: 250       # shundan kichik (uzoqdagi) odamlar saqlanmaydi, piksel
+  padding: 0.08             # ramkani biroz kengaytirib kesish
+
+monitor:
+  min_box_height: 300       # shundan kichik (uzoqdagi) odamlar tekshirilmaydi, piksel
+  check_every_sec: 0.5      # bitta odamni necha soniyada bir tekshirish
+  votes: 3                  # nechta kadr natijasi o'rtachalanib qaror chiqariladi
+  send: all                 # all = hammasini yuborish, violations = faqat forma/beyjik yo'qlarni
+  padding: 0.08
+
+checker:
+  reference_dir: reference  # namunalar: reference/forma, reference/formasiz, reference/beyjik, reference/beyjiksiz
+  threshold: 0.5            # 0.5 dan yuqori = bor. Ko'p xato "bor" chiqsa oshiring (0.6)
+  clip_model: ViT-B-32
+  clip_pretrained: laion2b_s34b_b79k
+  device: cpu
+
+telegram:
+  token: ""                 # @BotFather bergan token, masalan "123456:ABC-DEF..."
+  chat_id: []               # bo'sh qoldirsangiz bo'ladi: botga /start yozgan chatlar o'zi qo'shiladi
