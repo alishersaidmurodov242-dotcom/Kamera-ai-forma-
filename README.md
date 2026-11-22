@@ -47,9 +47,20 @@ Yashil ramka: odam yetarlicha yaqin, rasmi saqlanadi. To'q sariq ramka: odam uzo
    .\venv\Scripts\python monitor.py --show
    ```
 
-Har bir odam 3 kadrda tekshiriladi, natija rasm bilan botga keladi va
-`output/natijalar/` ga saqlanadi. Bot buyruqlari: `/holat`, `/stop`.
+**Qoida:** forma = yoqali ko'ylak (oq yoki qora) + qora shim; futbolka, xudi, sviter,
+boshqa rangdagi kiyim - formasiz. Beyjik = bo'yinda ko'k tasmali beyjik.
+
+**Qanday ishlaydi:**
+- Kadrga yangi kirgan odam darhol (~1 soniyada) 3 ta toza kadr bo'yicha tekshiriladi.
+- Faqat **old tomoni bilan, tik turgan, boshqalar to'smagan** kadrlar olinadi
+  (orqasi bilan, engashgan, stolda yotgan, kadr chetida - olinmaydi).
+- Rasmda **faqat shu odam** qoladi: fon va boshqa odamlar kulrang bilan yopiladi.
+- Beyjik: CLIP + ko'k tasmani piksellar bo'yicha qidirish. Forma: CLIP + ko'ylak rangi (oq/qora).
+- Bir joyda turgan / qayta ko'ringan odam `repeat_minutes` (30) o'tmaguncha qayta yuborilmaydi.
+
+Natija rasm bilan botga keladi va `output/natijalar/` ga saqlanadi. Bot buyruqlari: `/holat`, `/stop`.
 Faqat qoidabuzarlarni yuborish uchun: `monitor.send: violations`.
+Botga yubormasdan sinash: `.\venv\Scripts\python monitor.py --no-telegram --show`
 
 Namunalarni sinash: `.\venv\Scripts\python check_image.py output/snapshots/hozir.jpg`
 

@@ -1,7 +1,8 @@
 """3-QADAM: forma va beyjik nazorati + Telegram bot.
 
-Kameradagi har bir odamni topadi, kuzatadi, forma va beyjikni reference/ dagi
-namunalar bilan solishtiradi va natijani rasm bilan Telegram botga yuboradi.
+Kadrga yangi kirgan har bir odamni darhol tekshiradi (3 ta toza kadr bo'yicha),
+rasmini olomondan ajratib (faqat shu odam ko'rinadi) Telegram botga yuboradi.
+Bir joyda turgan yoki qayta ko'ringan odam `repeat_minutes` o'tmaguncha qayta yuborilmaydi.
 
     python monitor.py               # birinchi kamera
     python monitor.py --show        # oynada ko'rsatish (q - chiqish)
@@ -9,15 +10,18 @@ namunalar bilan solishtiradi va natijani rasm bilan Telegram botga yuboradi.
 """
 import argparse
 import time
+from collections import Counter
 from datetime import datetime
 
 import cv2
+import numpy as np
 from ultralytics import YOLO
 
 from core.checker import ATTRS, Checker
 from core.config import ROOT, get_camera, load_config, rtsp_url
 from core.stream import CameraStream
 from core.telegram import TelegramBot
+from core.vision import facing_front, iou, isolate, occlusion, sharpness
 
 NAMES = {"forma": ("👔", "Forma"), "beyjik": ("🪪", "Beyjik")}
 
@@ -28,9 +32,12 @@ def log(msg):
 
 def caption(cam_name, verdicts, n):
     lines = [f"📷 <b>{cam_name}</b> | {datetime.now():%Y-%m-%d %H:%M:%S}"]
-    for attr, (ok, score) in verdicts.items():
+    for attr, (ok, score, reason) in verdicts.items():
         icon, title = NAMES[attr]
-        lines.append(f"{icon} {title}: {'✅ bor' if ok else '❌ yo‘q'}  <i>({score:.0%})</i>")
+        line = f"{icon} {title}: {'✅ bor' if ok else '❌ yo‘q'}  <i>({score:.0%})</i>"
+        if not ok and reason:
+            line += f"\n      ↳ {reason}"
+        lines.append(line)
     lines.append(f"<i>{n} ta kadr bo'yicha</i>")
     return "\n".join(lines)
 
@@ -40,6 +47,7 @@ def main():
     ap.add_argument("--camera", default=None)
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--report-sec", type=float, default=30)
+    ap.add_argument("--no-telegram", action="store_true", help="botga yubormasdan sinash")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -47,57 +55,94 @@ def main():
     det = cfg["detector"]
     mon = cfg.get("monitor", {})
     min_h = mon.get("min_box_height", 300)
-    every = mon.get("check_every_sec", 0.5)
+    every = mon.get("check_every_sec", 0.3)
     votes = mon.get("votes", 3)
     send_mode = mon.get("send", "all")  # all | violations
     pad = mon.get("padding", 0.08)
+    max_occ = mon.get("max_occlusion", 0.25)
+    repeat_sec = mon.get("repeat_minutes", 30) * 60
+    same_sim = mon.get("same_person_similarity", 0.95)
+    seg_model = mon.get("seg_model", "yolo11n-seg.pt")
+    min_aspect = mon.get("min_aspect", 1.3)
+    short_sec, short_sim = 90, mon.get("short_same_similarity", 0.85)
 
-    log("CLIP modeli yuklanmoqda...")
-    checker = Checker(cfg.get("checker", {}))
+    log("Modellar yuklanmoqda...")
+    checker = Checker(cfg.get("checker", {}), seg_model=seg_model)
     for attr, (npos, nneg) in checker.counts.items():
-        log(f"namunalar: {attr}: {npos} ta bor, {nneg} ta yo'q (reference/{attr}, reference/{attr}siz)")
-        if npos == 0:
-            log(f"  ⚠ reference/{attr}/ bo'sh - faqat matnli tavsif bilan tekshiriladi (aniqlik past)")
+        log(f"namunalar: {attr}: {npos} ta bor, {nneg} ta yo'q")
 
-    stats = {"start": time.time(), "people": 0, "sent": 0, "forma_no": 0, "beyjik_no": 0}
+    stats = {"start": time.time(), "people": 0, "sent": 0, "repeat": 0, "forma_no": 0, "beyjik_no": 0}
 
     def status():
         m = (time.time() - stats["start"]) / 60
         return (f"📷 {cam['name']}: {'ulangan' if stream.connected else 'UZILGAN'}\n"
                 f"⏱ {m:.0f} daqiqa ishlayapti\n👥 tekshirilgan odamlar: {stats['people']}\n"
-                f"👔 formasiz: {stats['forma_no']}\n🪪 beyjiksiz: {stats['beyjik_no']}")
+                f"👔 formasiz: {stats['forma_no']}\n🪪 beyjiksiz: {stats['beyjik_no']}\n"
+                f"🔁 takroriy (yuborilmadi): {stats['repeat']}")
 
-    bot = TelegramBot(cfg.get("telegram", {}), status_fn=status).start()
-    model = YOLO(det["model"])
+    bot = TelegramBot({} if args.no_telegram else cfg.get("telegram", {}), status_fn=status).start()
+    model = YOLO(str(ROOT / seg_model))
+    pose = YOLO(str(ROOT / mon.get("pose_model", "yolo11n-pose.pt")))
     stream = CameraStream(rtsp_url(cam), cam["name"]).start()
     if not stream.wait_first_frame(20):
         raise SystemExit("Kameradan kadr kelmadi. Avval test_camera.py ni ishlating.")
     bot.send_text(f"▶️ Nazorat boshlandi: <b>{cam['name']}</b>")
     log(f"Nazorat boshlandi ({cam['name']}). To'xtatish: Ctrl+C (yoki oynada q).")
 
-    tracks: dict[int, dict] = {}  # tid -> {checks: [...], last_check, last_seen, best, done}
-    out_dir = ROOT / "output" / "natijalar" / cam["name"] / datetime.now().strftime("%Y-%m-%d")
+    tracks: dict[int, dict] = {}
+    lost: list[dict] = []     # yaqinda ko'rinmay qolganlar (ID almashsa, shu joyda davom ettiramiz)
+    gallery: list[tuple] = []  # (vektor, yuborilgan_vaqt) - qayta yubormaslik uchun
+    out_dir = ROOT / "output" / "natijalar" / cam["name"]
     t_report, frames, last_ts = time.time(), 0, 0.0
 
-    def finalize(tid, tr):
+    def finalize(tid, tr, now):
         tr["done"] = True
         n = len(tr["checks"])
+        emb = np.mean(tr["embs"], axis=0)
+        emb /= np.linalg.norm(emb) + 1e-9
+        tr["emb"] = emb
+        # shu odam yaqinda yuborilganmi? (tashqi ko'rinishi bo'yicha)
+        # yaqinda (90 s) yuborilgan bo'lsa - yumshoqroq chegara (ID almashgan o'sha odam),
+        # uzoqroq bo'lsa - qattiq chegara (bir xil formadagi boshqa ustozni adashtirmaslik uchun)
+        recent = [(float(emb @ g), t) for g, t in gallery
+                  if now - t < repeat_sec and float(emb @ g) >= (short_sim if now - t < short_sec else same_sim)]
+        if recent:
+            sim, t = max(recent)
+            tr["sent_at"] = t
+            stats["repeat"] += 1
+            log(f"odam id{tid}: takroriy (o'xshashlik {sim:.2f}, {(now - t) / 60:.0f} daq oldin yuborilgan) - yuborilmadi")
+            return
         verdicts = {}
         for attr in ATTRS:
-            s = sum(c[attr] for c in tr["checks"]) / n
-            verdicts[attr] = (s >= checker.threshold, s)
+            s = sum(c[attr][0] for c in tr["checks"]) / n
+            reasons = [c[attr][1] for c in tr["checks"] if c[attr][1]]
+            reason = Counter(reasons).most_common(1)[0][0] if reasons else ""
+            verdicts[attr] = (s >= checker.threshold, s, reason)
+        tr["sent_at"] = now
+        gallery.append((emb, now))
         stats["people"] += 1
         stats["forma_no"] += not verdicts["forma"][0]
         stats["beyjik_no"] += not verdicts["beyjik"][0]
-        txt = " | ".join(f"{NAMES[a][1]}: {'BOR' if ok else 'YOQ'} {s:.0%}" for a, (ok, s) in verdicts.items())
+        txt = " | ".join(f"{NAMES[a][1]}: {'BOR' if ok else 'YOQ'} {s:.0%}{f' ({r})' if not ok and r else ''}"
+                         for a, (ok, s, r) in verdicts.items())
         log(f"odam id{tid}: {txt}")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        tag = "_".join(f"{a}{'1' if ok else '0'}" for a, (ok, _) in verdicts.items())
-        cv2.imwrite(str(out_dir / f"{datetime.now():%H%M%S}_id{tid}_{tag}.jpg"), tr["best"])
-        violation = not all(ok for ok, _ in verdicts.values())
-        if send_mode == "all" or violation:
+        d = out_dir / datetime.now().strftime("%Y-%m-%d")
+        d.mkdir(parents=True, exist_ok=True)
+        tag = "_".join(f"{a}{'1' if ok else '0'}" for a, (ok, _, _) in verdicts.items())
+        cv2.imwrite(str(d / f"{datetime.now():%H%M%S}_id{tid}_{tag}.jpg"), tr["best"])
+        if send_mode == "all" or not all(ok for ok, _, _ in verdicts.values()):
             bot.send_photo(tr["best"], caption(cam["name"], verdicts, n))
             stats["sent"] += 1
+
+    def new_track(box, now):
+        # ID almashgan bo'lishi mumkin: shu joyda yaqinda yo'qolgan odamni davom ettiramiz
+        for i, old in enumerate(lost):
+            if now - old["last_seen"] < 30 and iou(box, old["box"]) > 0.3:
+                lost.pop(i)
+                old.update(box=box, last_seen=now)
+                return old
+        return {"checks": [], "embs": [], "last_check": 0.0, "best": None, "best_q": 0.0,
+                "done": False, "sent_at": 0.0, "box": box, "last_seen": now}
 
     try:
         while True:
@@ -110,42 +155,70 @@ def main():
             now = time.time()
             H, W = frame.shape[:2]
             res = model.track(frame, persist=True, classes=[0], conf=det["conf"], imgsz=det["imgsz"],
-                              device=det["device"], tracker="bytetrack.yaml", verbose=False)[0]
+                              device=det["device"], tracker="bytetrack.yaml", verbose=False, retina_masks=False)[0]
             vis = frame.copy() if args.show else None
 
             if res.boxes.id is not None:
-                for (x1, y1, x2, y2), tid in zip(res.boxes.xyxy.int().tolist(), res.boxes.id.int().tolist()):
-                    tr = tracks.setdefault(tid, {"checks": [], "last_check": 0, "best": None, "best_h": 0, "done": False})
-                    tr["last_seen"] = now
+                boxes = res.boxes.xyxy.int().tolist()
+                ids = res.boxes.id.int().tolist()
+                polys = list(res.masks.xy) if res.masks is not None else [None] * len(boxes)
+                for i, (box, tid) in enumerate(zip(boxes, ids)):
+                    x1, y1, x2, y2 = box
+                    tr = tracks.get(tid) or tracks.setdefault(tid, new_track(box, now))
+                    tr["box"], tr["last_seen"] = box, now
+                    if tr["done"] and now - tr["sent_at"] >= repeat_sec:  # uzoq turgan odam - qayta tekshiramiz
+                        tr.update(done=False, checks=[], embs=[], best=None, best_q=0.0)
                     bh = y2 - y1
-                    big = bh >= min_h
-                    if big and not tr["done"] and now - tr["last_check"] >= every:
-                        px, py = int((x2 - x1) * pad), int(bh * pad)
-                        crop = frame[max(0, y1 - py):min(H, y2 + py), max(0, x1 - px):min(W, x2 + px)].copy()
-                        person = frame[y1:y2, x1:x2]
-                        v = checker.check(person)
-                        tr["checks"].append({a: v[a].score for a in v})
+                    others = [b for j, b in enumerate(boxes) if j != i]
+                    occ = occlusion(box, others)
+                    at_edge = x1 <= 4 or y1 <= 4 or x2 >= W - 4  # chetda - tanasi to'liq kirmagan
+                    upright = bh >= min_aspect * (x2 - x1)  # tik turgan (yotgan/engashgan emas)
+                    good = bh >= min_h and occ <= max_occ and not at_edge and upright
+                    front = True
+                    if good and not tr["done"] and now - tr["last_check"] >= every:
                         tr["last_check"] = now
-                        if bh > tr["best_h"]:
-                            tr["best"], tr["best_h"] = crop, bh
+                        clean, mask, cut = isolate(frame, box, polys[i], [p for j, p in enumerate(polys) if j != i], pad)
+                        if cut > 0.08:  # tanasining bir qismi boshqa odam ortida - bu kadr yaramaydi
+                            front, why = False, "boshqa odam to'sib turibdi"
+                        else:
+                            front, why = facing_front(pose, clean)
+                        tr["why"] = why
+                    if good and front and not tr["done"] and tr["last_check"] == now:
+                        v, emb = checker.check(clean, mask)
+                        tr["checks"].append({a: (v[a].score, v[a].reason) for a in v})
+                        tr["embs"].append(emb)
+                        tr["last_check"] = now
+                        q = bh * min(1.0, sharpness(clean) / 150) * (1 - occ)  # eng yaxshi rasmni tanlaymiz
+                        if q > tr["best_q"]:
+                            tr["best"], tr["best_q"] = clean, q
                         if len(tr["checks"]) >= votes:
-                            finalize(tid, tr)
+                            finalize(tid, tr, now)
                     if vis is not None:
-                        color = (0, 200, 0) if big else (0, 140, 255)
+                        color = (0, 200, 0) if good and front else (0, 140, 255)
                         cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
-                        cv2.putText(vis, f"id{tid}{' OK' if tr['done'] else ''}", (x1, y1 - 8),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+                        label = f"id{tid}" + (" OK" if tr["done"] else f" {len(tr['checks'])}/{votes}")
+                        if occ > max_occ:
+                            label += " to'silgan"
+                        elif not upright:
+                            label += " egilgan"
+                        elif not front:
+                            label += " orqasi"
+                        cv2.putText(vis, label, (x1, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
-            # ko'rinmay qolgan odamlar: kamida 1 marta tekshirilgan bo'lsa, borini hisoblaymiz
-            for tid in [t for t, tr in tracks.items() if now - tr["last_seen"] > 5]:
+            # ko'rinmay qolganlar: tekshirilgan bo'lsa qaror chiqaramiz, keyin "yo'qolganlar"ga
+            for tid in [t for t, tr in tracks.items() if now - tr["last_seen"] > 3]:
                 tr = tracks.pop(tid)
                 if not tr["done"] and tr["checks"]:
-                    finalize(tid, tr)
+                    finalize(tid, tr, now)
+                lost.append(tr)
+            lost[:] = [t for t in lost if now - t["last_seen"] < 30]
+            gallery[:] = [g for g in gallery if now - g[1] < repeat_sec]
 
             if now - t_report >= args.report_sec:
                 log(f"{'ulangan' if stream.connected else 'UZILGAN'} | AI {frames / (now - t_report):4.1f} kadr/s | "
-                    f"kadrda: {len(res.boxes)} | tekshirildi: {stats['people']} | formasiz: {stats['forma_no']} | "
-                    f"beyjiksiz: {stats['beyjik_no']} | telegram: {bot.sent} yuborildi, {bot.errors} xato")
+                    f"kadrda: {len(res.boxes)} | yuborildi: {stats['people']} | takroriy: {stats['repeat']} | "
+                    f"formasiz: {stats['forma_no']} | beyjiksiz: {stats['beyjik_no']} | "
+                    f"telegram: {bot.sent} ok, {bot.errors} xato")
                 t_report, frames = now, 0
 
             if vis is not None:
@@ -158,7 +231,7 @@ def main():
         stream.stop()
         cv2.destroyAllWindows()
         bot.send_text(f"⏹ Nazorat to'xtadi: <b>{cam['name']}</b>\n{status()}")
-        time.sleep(2)  # navbatdagi xabarlar ketib ulgursin
+        time.sleep(2)
         bot.stop()
         log(f"Tugadi. {status()}".replace("\n", " | "))
 

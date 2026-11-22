@@ -30,14 +30,23 @@ collect:
 
 monitor:
   min_box_height: 300       # shundan kichik (uzoqdagi) odamlar tekshirilmaydi, piksel
-  check_every_sec: 0.5      # bitta odamni necha soniyada bir tekshirish
+  check_every_sec: 0.3      # bitta odamni necha soniyada bir tekshirish
   votes: 3                  # nechta kadr natijasi o'rtachalanib qaror chiqariladi
   send: all                 # all = hammasini yuborish, violations = faqat forma/beyjik yo'qlarni
   padding: 0.08
+  max_occlusion: 0.25       # boshqa odam shuncha qismini to'sib tursa, kadr tashlab yuboriladi
+  repeat_minutes: 30        # bitta odam shuncha daqiqadan keyin qayta yuboriladi
+  same_person_similarity: 0.95  # tashqi ko'rinish o'xshashligi: shundan yuqori = o'sha odam
+  seg_model: yolo11n-seg.pt # odamni olomondan ajratish (segmentatsiya)
+  pose_model: yolo11n-pose.pt # odam old tomoni bilan turganini aniqlash (orqasi bilan - tekshirilmaydi)
+  min_aspect: 1.3           # ramka bo'yi enidan shuncha marta katta bo'lsin (tik turgan odam)
+  short_same_similarity: 0.85  # 90 soniya ichida shunchalik o'xshash odam - o'sha odam (ID almashgan)
 
 checker:
   reference_dir: reference  # namunalar: reference/forma, reference/formasiz, reference/beyjik, reference/beyjiksiz
   threshold: 0.5            # 0.5 dan yuqori = bor. Ko'p xato "bor" chiqsa oshiring (0.6)
+  shirt_color_min: 0.6      # ko'ylak qismining kamida shuncha qismi oq/qora bo'lishi kerak
+  lanyard_min: 0.10         # ko'k tasma uzunligi (odam bo'yiga nisbatan), shundan uzun bo'lsa - beyjik bor
   clip_model: ViT-B-32
   clip_pretrained: laion2b_s34b_b79k
   device: cpu

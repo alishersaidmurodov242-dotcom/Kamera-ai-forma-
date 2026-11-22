@@ -1,12 +1,15 @@
 """Forma va beyjikni namuna rasmlar bilan solishtirib tekshiradi (o'rgatishsiz).
 
-CLIP modeli rasmni "ma'no vektori"ga aylantiradi. Odam rasmi:
-  * reference/forma, reference/beyjik dagi namunalarga qanchalik o'xshashligi,
-  * reference/formasiz, reference/beyjiksiz dagi namunalarga qanchalik o'xshashligi,
-  * va matnli tavsif ("bo'yniga beyjik osgan odam") bilan solishtiriladi.
+Qoida:
+  * FORMA  = yoqali ko'ylak (oq yoki qora) + qora shim. Futbolka, xudi, sviter,
+             boshqa rangdagi ko'ylak/kurtka - formasiz.
+  * BEYJIK = bo'yinda tasmaga osilgan beyjik.
 
-Ikkala tomonda ham namuna bo'lsa, eng ishonchli usul shu: qaysi to'plamga yaqin bo'lsa, shu javob.
-Faqat "bor" namunalari bo'lsa, namunaga o'xshashlik va matnli baho birlashtiriladi.
+CLIP modeli odam rasmini:
+  * reference/forma, reference/beyjik dagi namunalarga,
+  * reference/formasiz, reference/beyjiksiz dagi namunalarga,
+  * va matnli tavsiflarga solishtiradi.
+Forma uchun qo'shimcha: ko'ylak rangi piksellar bo'yicha tekshiriladi (oq/qora bo'lishi shart).
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import torch
 from PIL import Image
 
 from core.config import ROOT
+from core.vision import isolate, lanyard_length, shirt_color_ok_fraction
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic", ".heif"}
 
@@ -27,20 +31,24 @@ ATTRS = {
     "forma": {
         "region": (0.0, 1.0),
         "pos_text": [
-            "a person wearing a white long-sleeve collared dress shirt with buttons and dark trousers",
-            "a teacher in a formal button-up shirt with a collar, office uniform",
+            "a person wearing a white long-sleeve collared button-up dress shirt and black trousers",
+            "a person wearing a black collared button-up dress shirt and black trousers",
+            "a teacher in a formal white shirt with a collar and dark pants",
         ],
         "neg_text": [
             "a person wearing a short-sleeve t-shirt",
-            "a person wearing a plain white t-shirt without a collar",
-            "a person in casual clothes, hoodie, jacket or sweater",
+            "a person wearing a plain t-shirt without a collar",
+            "a person wearing a hoodie or a sweatshirt",
+            "a person wearing a sweater or a knitted jumper",
+            "a person wearing a colorful or checkered shirt",
+            "a person in casual clothes and jeans",
         ],
     },
     "beyjik": {
-        "region": (0.12, 0.62),  # ko'krak qismi
+        "region": (0.10, 0.62),  # bo'yin va ko'krak qismi
         "pos_text": [
             "a person wearing an ID badge on a lanyard around the neck",
-            "a name badge card hanging on a person's chest",
+            "a name badge card hanging on a strap on a person's chest",
         ],
         "neg_text": [
             "a person's chest without any badge or lanyard",
@@ -53,8 +61,9 @@ ATTRS = {
 @dataclass
 class Verdict:
     ok: bool
-    score: float  # 0..1, 0.5 dan yuqori = bor
+    score: float  # 0..1, threshold dan yuqori = bor
     detail: str
+    reason: str = ""  # yo'q bo'lsa - nima uchun
 
 
 def _read(path: Path):
@@ -65,34 +74,34 @@ def _read(path: Path):
         pillow_heif.register_heif_opener()
         im = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
         return cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)
-    # Windows da kirill/lotin bo'lmagan yo'llar uchun imdecode
-    data = np.fromfile(str(path), dtype=np.uint8)
+    data = np.fromfile(str(path), dtype=np.uint8)  # kirillcha yo'llar uchun ham ishlaydi
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
-def region_crop(person_bgr, region):
-    h = person_bgr.shape[0]
+def region_crop(img, region):
+    h = img.shape[0]
     y1, y2 = int(h * region[0]), max(int(h * region[1]), int(h * region[0]) + 2)
-    return person_bgr[y1:y2]
+    return img[y1:y2]
 
 
 class Checker:
-    def __init__(self, cfg: dict | None = None):
+    def __init__(self, cfg: dict | None = None, seg_model: str = "yolo11n-seg.pt"):
         import open_clip
 
         cfg = cfg or {}
         self.ref_dir = ROOT / cfg.get("reference_dir", "reference")
         self.threshold = float(cfg.get("threshold", 0.5))
+        self.color_min = float(cfg.get("shirt_color_min", 0.6))
+        self.lanyard_min = float(cfg.get("lanyard_min", 0.10))
         self.device = cfg.get("device", "cpu")
+        self.seg_model = seg_model
         name = cfg.get("clip_model", "ViT-B-32")
         pretrained = cfg.get("clip_pretrained", "laion2b_s34b_b79k")
         self.model, _, self.preprocess = open_clip.create_model_and_transforms(name, pretrained=pretrained)
         self.model.eval().to(self.device)
         self.tokenizer = open_clip.get_tokenizer(name)
-        self.text = {}
+        self.text = {a: (self._embed_text(s["pos_text"]), self._embed_text(s["neg_text"])) for a, s in ATTRS.items()}
         self.refs = {}
-        for attr, spec in ATTRS.items():
-            self.text[attr] = (self._embed_text(spec["pos_text"]), self._embed_text(spec["neg_text"]))
         self.reload_references()
 
     # ---------- embeddinglar ----------
@@ -110,7 +119,27 @@ class Checker:
         ]).to(self.device)
         return torch.nn.functional.normalize(self.model.encode_image(batch), dim=-1)
 
-    def _load_folder(self, folder: Path, region, crop_people: bool):
+    # ---------- namunalar ----------
+    def _clean_person(self, im):
+        """Namuna rasmidagi eng katta odamni kameradagidek "toza" qilib ajratadi."""
+        from ultralytics import YOLO
+
+        if not hasattr(self, "_yolo"):
+            self._yolo = YOLO(str(ROOT / self.seg_model))
+        h, w = im.shape[:2]
+        s = min(1.0, 1280 / max(h, w))
+        small = cv2.resize(im, (int(w * s), int(h * s))) if s < 1 else im
+        r = self._yolo(small, classes=[0], conf=0.3, verbose=False, retina_masks=True)[0]
+        if not len(r.boxes):
+            return None
+        boxes = r.boxes.xyxy.cpu().numpy().astype(int)
+        i = int(np.argmax([(b[2] - b[0]) * (b[3] - b[1]) for b in boxes]))
+        polys = r.masks.xy if r.masks is not None else [None] * len(boxes)
+        others = [p for j, p in enumerate(polys) if j != i and p is not None]
+        clean, _, _ = isolate(small, boxes[i].tolist(), polys[i], others, pad=0.0)
+        return clean
+
+    def _load_folder(self, folder: Path, region):
         imgs = []
         if not folder.exists():
             return None, 0
@@ -119,71 +148,74 @@ class Checker:
                 continue
             im = _read(p)
             if im is None:
+                print(f"[checker] o'qib bo'lmadi: {p}")
                 continue
-            # Namunadagi odamni topib kesamiz, keyin kameradagidek kerakli qismini olamiz.
-            # Odam topilmasa (masalan, faqat beyjikning yaqin rasmi) - butunligicha olamiz.
-            if crop_people:
-                person = self._largest_person(im)
-                if person is not None:
-                    im = region_crop(person, region)
-            imgs.append(im)
+            person = self._clean_person(im)
+            # odam topilmasa (masalan, faqat beyjikning yaqin rasmi) - butunligicha
+            imgs.append(region_crop(person, region) if person is not None else im)
         return self._embed_images(imgs), len(imgs)
-
-    def _largest_person(self, im):
-        from ultralytics import YOLO
-
-        if not hasattr(self, "_yolo"):
-            self._yolo = YOLO(str(ROOT / "yolo11n.pt"))
-        h, w = im.shape[:2]
-        s = 1280 / max(h, w)
-        small = cv2.resize(im, (int(w * s), int(h * s))) if s < 1 else im
-        r = self._yolo(small, classes=[0], conf=0.3, verbose=False)[0]
-        if not len(r.boxes):
-            return None
-        boxes = r.boxes.xyxy.cpu().numpy() / min(s, 1)
-        x1, y1, x2, y2 = max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])).astype(int)
-        return im[max(0, y1):y2, max(0, x1):x2]
 
     def reload_references(self):
         self.counts = {}
         for attr, spec in ATTRS.items():
-            pos, npos = self._load_folder(self.ref_dir / attr, spec["region"], True)
-            neg, nneg = self._load_folder(self.ref_dir / f"{attr}siz", spec["region"], True)
+            pos, npos = self._load_folder(self.ref_dir / attr, spec["region"])
+            neg, nneg = self._load_folder(self.ref_dir / f"{attr}siz", spec["region"])
             self.refs[attr] = (pos, neg)
             self.counts[attr] = (npos, nneg)
         return self.counts
 
     # ---------- tekshirish ----------
     @torch.no_grad()
-    def check(self, person_bgr) -> dict[str, Verdict]:
+    def check(self, person_bgr, mask=None):
+        """person_bgr - "toza" odam rasmi (isolate() dan), mask - uning niqobi.
+        ({belgi: Verdict}, identifikatsiya_vektori) qaytaradi."""
         crops = [region_crop(person_bgr, ATTRS[a]["region"]) for a in ATTRS]
         embs = self._embed_images(crops)
         out = {}
         for i, attr in enumerate(ATTRS):
             e = embs[i : i + 1]
             pos_t, neg_t = self.text[attr]
-            # matnli baho: ijobiy tavsiflar ehtimoli (0..1)
             logits = 100.0 * torch.cat([e @ pos_t.T, e @ neg_t.T], dim=1)
-            prob = logits.softmax(dim=1)
-            text_score = float(prob[0, : pos_t.shape[0]].sum())
+            text_score = float(logits.softmax(dim=1)[0, : pos_t.shape[0]].sum())
 
             pos_r, neg_r = self.refs[attr]
             top = lambda r: float((e @ r.T).topk(min(3, r.shape[0]), dim=1).values.mean())  # noqa: E731
-            # Namuna kam bo'lsa, unga kam ishonamiz: 10+ tadan bo'lsa to'liq vazn
+            # namuna kam bo'lsa, unga kam ishonamiz: 10+ tadan bo'lsa to'liq vazn
             if pos_r is not None and neg_r is not None:
                 sp, sn = top(pos_r), top(neg_r)
-                w = 0.75 * min(1.0, min(pos_r.shape[0], neg_r.shape[0]) / 10)
-                ref_score = 1 / (1 + np.exp(-(sp - sn) * 40))  # farq -> 0..1
+                w = 0.6 * min(1.0, min(pos_r.shape[0], neg_r.shape[0]) / 10)
+                ref_score = 1 / (1 + np.exp(-(sp - sn) * 40))
                 score = w * ref_score + (1 - w) * text_score
                 detail = f"namuna {sp:.2f}/{sn:.2f} (vazn {w:.0%}), matn {text_score:.2f}"
             elif pos_r is not None:
                 sp = top(pos_r)
-                w = 0.5 * min(1.0, pos_r.shape[0] / 10)
-                ref_score = float(np.clip((sp - 0.60) / 0.25, 0, 1))
-                score = w * ref_score + (1 - w) * text_score
+                w = 0.4 * min(1.0, pos_r.shape[0] / 10)
+                score = w * float(np.clip((sp - 0.60) / 0.25, 0, 1)) + (1 - w) * text_score
                 detail = f"namuna {sp:.2f} (vazn {w:.0%}), matn {text_score:.2f}"
             else:
                 score = text_score
-                detail = f"matn {text_score:.2f} (namuna yo'q)"
-            out[attr] = Verdict(score >= self.threshold, score, detail)
-        return out
+                detail = f"matn {text_score:.2f}"
+
+            reason = ""
+            if attr == "forma":
+                m = mask if mask is not None else np.full(person_bgr.shape[:2], 255, np.uint8)
+                frac = shirt_color_ok_fraction(person_bgr, m)
+                detail += f", oq/qora {frac:.0%}"
+                if frac < self.color_min:
+                    score = min(score, 0.49 * frac / self.color_min)
+                    reason = "kiyim rangi oq/qora emas"
+                elif score < self.threshold:
+                    reason = "futbolka/xudi yoki rasmiy ko'ylak emas"
+            else:  # beyjik: ko'k tasma topilsa - bor; topilmasa CLIP juda ishonchli bo'lishi kerak
+                m = mask if mask is not None else np.full(person_bgr.shape[:2], 255, np.uint8)
+                lan = lanyard_length(person_bgr, m)
+                if lan >= self.lanyard_min:
+                    score = max(score, 0.9)
+                    detail += f", tasma {lan:.2f}"
+                else:
+                    score *= 0.6
+                    detail += ", tasma yo'q"
+                if score < self.threshold:
+                    reason = "bo'yinda tasmali beyjik ko'rinmadi"
+            out[attr] = Verdict(score >= self.threshold, score, detail, reason)
+        return out, embs[0].cpu().numpy()  # butun odam vektori - qayta yubormaslik uchun
