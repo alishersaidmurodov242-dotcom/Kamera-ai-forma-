@@ -10,3 +10,4 @@ reference/**/*
 !reference/**/
 !reference/README.md
 !reference/**/.gitkeep
+kernel.errors.txt

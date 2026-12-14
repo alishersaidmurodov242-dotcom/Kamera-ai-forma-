@@ -54,7 +54,9 @@ boshqa rangdagi kiyim - formasiz. Beyjik = bo'yinda ko'k tasmali beyjik.
 - Kadrga yangi kirgan odam darhol (~1 soniyada) 3 ta toza kadr bo'yicha tekshiriladi.
 - Faqat **old tomoni bilan, tik turgan, boshqalar to'smagan** kadrlar olinadi
   (orqasi bilan, engashgan, stolda yotgan, kadr chetida - olinmaydi).
-- Rasmda **faqat shu odam** qoladi: fon va boshqa odamlar kulrang bilan yopiladi.
+- **Masofa:** forma ~11 m gacha (150 px), beyjik ~5-6 m gacha (300 px). Uzoqda beyjik ko'rinmasa
+  "yo'q" emas, "aniqlab bo'lmadi" deyiladi; odam yaqinlashsa yaqin kadrlar bo'yicha qaror chiqadi.
+- Botga **asl fonli rasm** boradi, boshqa odamlar mozaika bilan yopiladi (AI esa fonsiz rasmni tekshiradi).
 - Beyjik: CLIP + ko'k tasmani piksellar bo'yicha qidirish. Forma: CLIP + ko'ylak rangi (oq/qora).
 - Bir joyda turgan / qayta ko'ringan odam `repeat_minutes` (30) o'tmaguncha qayta yuborilmaydi.
 
@@ -63,6 +65,32 @@ Faqat qoidabuzarlarni yuborish uchun: `monitor.send: violations`.
 Botga yubormasdan sinash: `.\venv\Scripts\python monitor.py --no-telegram --show`
 
 Namunalarni sinash: `.\venv\Scripts\python check_image.py output/snapshots/hozir.jpg`
+
+## Sinov rejimi: o'qituvchi / o'quvchini ajratish
+
+Sinfda kim o'qituvchi, kim o'quvchi ekanini aniqlaydi va **faqat yozib boradi** (botga hech narsa
+yubormaydi, forma tekshirilmaydi). Maqsad - usul qanchalik aniq ishlashini o'lchash.
+
+```powershell
+.\venv\Scripts\python roles.py --camera 7-sinf --show         # oynada ko'rish
+.\venv\Scripts\python roles.py --camera 7-sinf --minutes 45   # bir dars, keyin o'zi to'xtaydi
+```
+
+Rol dars davomida yig'ilgan belgilar bo'yicha beriladi (bitta kadrga ishonilmaydi):
+tik turgan / o'tirgan, ko'pchilikka teskari qaragan, o'qituvchi zonasida, yonida hech kim yo'q.
+
+- Natija: `output/rollar/<kamera>/<sana_vaqt>/` - `rollar.csv`, `kadr.jpg`, `odamlar/idN.jpg`.
+- Aniqlikni sanash: `rollar.csv` dagi `togri_rol` ustunini rasmlarga qarab qo'lda to'ldiring.
+- Zona: `--show` oynasida doska / o'qituvchi stoli atrofining burchaklarini sichqoncha bilan bosing,
+  terminalga chiqqan `teacher_zone: ...` qatorini `config.yaml` dagi shu kameraga yozing.
+- Beyjik: bo'ynida ko'k tasma bir necha kadrda ko'rinsa - darhol o'qituvchi (beyjikni faqat o'qituvchilar taqadi).
+- Dars jadvali: `config.yaml` -> `schedules` va kameradagi `schedule: A/B`. Rol faqat dars vaqtida yig'iladi,
+  har bir dars alohida faylga yoziladi (`5-soat_rollar.csv`), tanaffusda hech narsa yig'ilmaydi.
+- Botga yuborish: `roles.py --camera 7-sinf --show --telegram`. O'quvchi - "Forma bor/yo'q"
+  (forma = ustki kiyim oq, hijob bo'lsa u ham oq), o'qituvchi - "Beyjik bor/yo'q" (rasm beyjik ko'ringan
+  kadrdan olinadi). Shubhali holatlar yuborilmaydi. `--dry-run` - yubormasdan sinash
+  (rasmlar `output/natijalar/` ga tushadi).
+- Sozlamalar: `config.yaml` -> `roles` (qarang: `config.example.yaml`).
 
 ## Reja
 

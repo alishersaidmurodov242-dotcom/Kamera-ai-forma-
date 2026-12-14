@@ -19,21 +19,21 @@ from ultralytics import YOLO
 
 from core.checker import ATTRS, Checker
 from core.config import ROOT, get_camera, load_config, rtsp_url
+from core.detector import load_detector, log
 from core.stream import CameraStream
 from core.telegram import TelegramBot
-from core.vision import facing_front, iou, isolate, occlusion, sharpness
+from core.vision import facing_front, iou, isolate, natural_photo, occlusion, sharpness
 
 NAMES = {"forma": ("👔", "Forma"), "beyjik": ("🪪", "Beyjik")}
-
-
-def log(msg):
-    print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
 def caption(cam_name, verdicts, n):
     lines = [f"📷 <b>{cam_name}</b> | {datetime.now():%Y-%m-%d %H:%M:%S}"]
     for attr, (ok, score, reason) in verdicts.items():
         icon, title = NAMES[attr]
+        if ok is None:
+            lines.append(f"{icon} {title}: ❔ aniqlab bo‘lmadi\n      ↳ {reason}")
+            continue
         line = f"{icon} {title}: {'✅ bor' if ok else '❌ yo‘q'}  <i>({score:.0%})</i>"
         if not ok and reason:
             line += f"\n      ↳ {reason}"
@@ -52,9 +52,11 @@ def main():
 
     cfg = load_config()
     cam = get_camera(cfg, args.camera)
-    det = cfg["detector"]
     mon = cfg.get("monitor", {})
+    det = {**cfg["detector"], **{k: mon[k] for k in ("imgsz", "conf", "device") if k in mon}}
     min_h = mon.get("min_box_height", 300)
+    badge_h = max(min_h, mon.get("badge_min_height", 300))  # shundan kichik odamda "beyjik yo'q" deyilmaydi
+    far_wait = mon.get("far_wait_sec", 8)
     every = mon.get("check_every_sec", 0.3)
     votes = mon.get("votes", 3)
     send_mode = mon.get("send", "all")  # all | violations
@@ -81,7 +83,7 @@ def main():
                 f"🔁 takroriy (yuborilmadi): {stats['repeat']}")
 
     bot = TelegramBot({} if args.no_telegram else cfg.get("telegram", {}), status_fn=status).start()
-    model = YOLO(str(ROOT / seg_model))
+    model, det_device, det_size = load_detector(seg_model, det)
     pose = YOLO(str(ROOT / mon.get("pose_model", "yolo11n-pose.pt")))
     stream = CameraStream(rtsp_url(cam), cam["name"]).start()
     if not stream.wait_first_frame(20):
@@ -97,6 +99,13 @@ def main():
 
     def finalize(tid, tr, now):
         tr["done"] = True
+        # yaqindan olingan kadrlar bo'lsa - faqat ular, bo'lmasa uzoqdagilar bo'yicha qaror
+        near = [j for j, f in enumerate(tr["far"]) if not f]
+        is_far = not near
+        if near:
+            tr["checks"] = [tr["checks"][j] for j in near]
+            tr["embs"] = [tr["embs"][j] for j in near]
+            tr["far"] = [False] * len(near)
         n = len(tr["checks"])
         emb = np.mean(tr["embs"], axis=0)
         emb /= np.linalg.norm(emb) + 1e-9
@@ -117,21 +126,28 @@ def main():
             s = sum(c[attr][0] for c in tr["checks"]) / n
             reasons = [c[attr][1] for c in tr["checks"] if c[attr][1]]
             reason = Counter(reasons).most_common(1)[0][0] if reasons else ""
-            verdicts[attr] = (s >= checker.threshold, s, reason)
+            ok = bool(s >= checker.threshold)
+            if attr == "beyjik" and is_far and not ok:  # uzoqdan ko'rinmasligi "yo'q" degani emas
+                ok, reason = None, "odam uzoqda"
+            verdicts[attr] = (ok, s, reason)
         tr["sent_at"] = now
         gallery.append((emb, now))
         stats["people"] += 1
-        stats["forma_no"] += not verdicts["forma"][0]
-        stats["beyjik_no"] += not verdicts["beyjik"][0]
-        txt = " | ".join(f"{NAMES[a][1]}: {'BOR' if ok else 'YOQ'} {s:.0%}{f' ({r})' if not ok and r else ''}"
+        stats["forma_no"] += verdicts["forma"][0] is False
+        stats["beyjik_no"] += verdicts["beyjik"][0] is False
+        txt = " | ".join(f"{NAMES[a][1]}: {'ANIQLANMADI' if ok is None else 'BOR' if ok else 'YOQ'} {s:.0%}{f' ({r})' if not ok and r else ''}"
                          for a, (ok, s, r) in verdicts.items())
         log(f"odam id{tid}: {txt}")
         d = out_dir / datetime.now().strftime("%Y-%m-%d")
         d.mkdir(parents=True, exist_ok=True)
-        tag = "_".join(f"{a}{'1' if ok else '0'}" for a, (ok, _, _) in verdicts.items())
+        tag = "_".join(f"{a}{'x' if ok is None else '1' if ok else '0'}" for a, (ok, _, _) in verdicts.items())
         cv2.imwrite(str(d / f"{datetime.now():%H%M%S}_id{tid}_{tag}.jpg"), tr["best"])
-        if send_mode == "all" or not all(ok for ok, _, _ in verdicts.values()):
-            bot.send_photo(tr["best"], caption(cam["name"], verdicts, n))
+        if send_mode == "all" or any(ok is False for ok, _, _ in verdicts.values()):
+            photo = tr["best"]
+            if photo.shape[0] < 480:  # uzoqdagi odam rasmi telefonda mayda ko'rinmasin
+                k = 480 / photo.shape[0]
+                photo = cv2.resize(photo, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
+            bot.send_photo(photo, caption(cam["name"], verdicts, n))
             stats["sent"] += 1
 
     def new_track(box, now):
@@ -141,7 +157,7 @@ def main():
                 lost.pop(i)
                 old.update(box=box, last_seen=now)
                 return old
-        return {"checks": [], "embs": [], "last_check": 0.0, "best": None, "best_q": 0.0,
+        return {"checks": [], "embs": [], "far": [], "first_check": 0.0, "last_check": 0.0, "best": None, "best_q": 0.0,
                 "done": False, "sent_at": 0.0, "box": box, "last_seen": now}
 
     try:
@@ -154,8 +170,8 @@ def main():
             frames += 1
             now = time.time()
             H, W = frame.shape[:2]
-            res = model.track(frame, persist=True, classes=[0], conf=det["conf"], imgsz=det["imgsz"],
-                              device=det["device"], tracker="bytetrack.yaml", verbose=False, retina_masks=False)[0]
+            res = model.track(frame, persist=True, classes=[0], conf=det["conf"], imgsz=det_size,
+                              device=det_device, tracker="bytetrack.yaml", verbose=False, retina_masks=False)[0]
             vis = frame.copy() if args.show else None
 
             if res.boxes.id is not None:
@@ -167,7 +183,7 @@ def main():
                     tr = tracks.get(tid) or tracks.setdefault(tid, new_track(box, now))
                     tr["box"], tr["last_seen"] = box, now
                     if tr["done"] and now - tr["sent_at"] >= repeat_sec:  # uzoq turgan odam - qayta tekshiramiz
-                        tr.update(done=False, checks=[], embs=[], best=None, best_q=0.0)
+                        tr.update(done=False, checks=[], embs=[], far=[], first_check=0.0, best=None, best_q=0.0)
                     bh = y2 - y1
                     others = [b for j, b in enumerate(boxes) if j != i]
                     occ = occlusion(box, others)
@@ -175,40 +191,52 @@ def main():
                     upright = bh >= min_aspect * (x2 - x1)  # tik turgan (yotgan/engashgan emas)
                     good = bh >= min_h and occ <= max_occ and not at_edge and upright
                     front = True
+                    is_far = bh < badge_h
                     if good and not tr["done"] and now - tr["last_check"] >= every:
                         tr["last_check"] = now
                         clean, mask, cut = isolate(frame, box, polys[i], [p for j, p in enumerate(polys) if j != i], pad)
                         if cut > 0.08:  # tanasining bir qismi boshqa odam ortida - bu kadr yaramaydi
                             front, why = False, "boshqa odam to'sib turibdi"
                         else:
-                            front, why = facing_front(pose, clean)
+                            front, why = facing_front(pose, clean, legs_cut=y2 >= H - 4)
                         tr["why"] = why
                     if good and front and not tr["done"] and tr["last_check"] == now:
                         v, emb = checker.check(clean, mask)
                         tr["checks"].append({a: (v[a].score, v[a].reason) for a in v})
                         tr["embs"].append(emb)
+                        tr["far"].append(is_far)
+                        tr["first_check"] = tr["first_check"] or now
+                        if tr["far"].count(True) > 5:  # uzoq kadrlarning eng eskisini tashlaymiz
+                            j = tr["far"].index(True)
+                            for key in ("checks", "embs", "far"):
+                                tr[key].pop(j)
                         tr["last_check"] = now
                         q = bh * min(1.0, sharpness(clean) / 150) * (1 - occ)  # eng yaxshi rasmni tanlaymiz
                         if q > tr["best_q"]:
-                            tr["best"], tr["best_q"] = clean, q
-                        if len(tr["checks"]) >= votes:
+                            tr["best_q"] = q
+                            tr["best"] = natural_photo(frame, box, polys[i], [p for j, p in enumerate(polys) if j != i], pad)
+                        near_n = tr["far"].count(False)
+                        if near_n >= votes or (is_far and len(tr["checks"]) >= votes
+                                               and now - tr["first_check"] >= far_wait):
                             finalize(tid, tr, now)
                     if vis is not None:
                         color = (0, 200, 0) if good and front else (0, 140, 255)
                         cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
                         label = f"id{tid}" + (" OK" if tr["done"] else f" {len(tr['checks'])}/{votes}")
+                        if is_far:
+                            label += " uzoq"
                         if occ > max_occ:
                             label += " to'silgan"
                         elif not upright:
                             label += " egilgan"
                         elif not front:
-                            label += " orqasi"
+                            label += " mos emas"
                         cv2.putText(vis, label, (x1, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
             # ko'rinmay qolganlar: tekshirilgan bo'lsa qaror chiqaramiz, keyin "yo'qolganlar"ga
             for tid in [t for t, tr in tracks.items() if now - tr["last_seen"] > 3]:
                 tr = tracks.pop(tid)
-                if not tr["done"] and tr["checks"]:
+                if not tr["done"] and (False in tr["far"] or len(tr["checks"]) >= 2):
                     finalize(tid, tr, now)
                 lost.append(tr)
             lost[:] = [t for t in lost if now - t["last_seen"] < 30]

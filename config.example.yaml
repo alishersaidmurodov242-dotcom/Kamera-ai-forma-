@@ -14,6 +14,37 @@ cameras:
   #   user: admin
   #   password: "PAROL"
   #   channel: 101
+  # Sinf kamerasi (roles.py uchun). teacher_zone - doska / o'qituvchi stoli atrofi,
+  # kadrga nisbatan 0..1 nuqtalar; `roles.py --show` oynasida sichqoncha bilan bosib olinadi.
+  # - name: 7-sinf
+  #   ip: 192.168.1.66
+  #   port: 554
+  #   user: admin
+  #   password: "PAROL"
+  #   channel: 101
+  #   teacher_zone: [[0.05, 0.10], [0.60, 0.10], [0.60, 0.45], [0.05, 0.45]]
+  #   schedule: B           # pastdagi schedules dan qaysi jadval (yozilmasa rol doim yig'iladi)
+
+# Qo'ng'iroqlar jadvali (roles.py): rol faqat dars vaqtida yig'iladi, tanaffusda - yo'q.
+schedules:
+  A:                        # nonushta 08:00, tushlik 12:10
+    1-soat: "08:30-09:15"
+    2-soat: "09:25-10:10"
+    3-soat: "10:20-11:05"
+    4-soat: "11:15-12:00"
+    5-soat: "13:10-13:55"
+    6-soat: "14:00-14:45"
+    7-soat: "15:25-16:10"
+    8-soat: "16:15-17:00"
+  B:                        # 1-soat 08:15, tushlik 13:10
+    1-soat: "08:15-09:00"
+    2-soat: "09:25-10:10"
+    3-soat: "10:20-11:05"
+    4-soat: "11:15-12:00"
+    5-soat: "12:10-12:55"
+    6-soat: "14:00-14:45"
+    7-soat: "15:25-16:10"
+    8-soat: "16:15-17:00"
 
 detector:
   model: yolo11n.pt         # birinchi ishga tushganda o'zi yuklab olinadi
@@ -29,7 +60,12 @@ collect:
   padding: 0.08             # ramkani biroz kengaytirib kesish
 
 monitor:
-  min_box_height: 300       # shundan kichik (uzoqdagi) odamlar tekshirilmaydi, piksel
+  imgsz: 1280               # katta = uzoqdagi odamni yaxshi topadi
+  conf: 0.35
+  device: xpu               # xpu = Intel GPU (OpenVINO), cpu = protsessor (sekin, 640 qiling)
+  min_box_height: 150       # forma shu balandlikdan tekshiriladi, piksel (~11 m)
+  badge_min_height: 300     # beyjik 'yo'q' deyish uchun odam kamida shunday katta bo'lsin (~5-6 m)
+  far_wait_sec: 8           # uzoqdagi odam yaqinlashishini shuncha soniya kutamiz
   check_every_sec: 0.3      # bitta odamni necha soniyada bir tekshirish
   votes: 3                  # nechta kadr natijasi o'rtachalanib qaror chiqariladi
   send: all                 # all = hammasini yuborish, violations = faqat forma/beyjik yo'qlarni
@@ -41,6 +77,25 @@ monitor:
   pose_model: yolo11n-pose.pt # odam old tomoni bilan turganini aniqlash (orqasi bilan - tekshirilmaydi)
   min_aspect: 1.3           # ramka bo'yi enidan shuncha marta katta bo'lsin (tik turgan odam)
   short_same_similarity: 0.85  # 90 soniya ichida shunchalik o'xshash odam - o'sha odam (ID almashgan)
+
+roles:                      # roles.py - sinov rejimi: o'qituvchi / o'quvchini ajratish
+  sample_sec: 0.5           # har bir odam necha soniyada bir marta baholanadi
+  min_observe_sec: 60       # shuncha kuzatilmaguncha rol berilmaydi
+  teacher_score: 0.6        # ball shundan yuqori = o'qituvchi
+  student_score: 0.4        # ball shundan past = o'quvchi (orasi - noaniq)
+  lesson_skip_start_min: 3  # dars boshidagi shuncha daqiqa hisobga olinmaydi (hamma joyiga o'tirguncha)
+  lesson_skip_end_min: 1    # dars oxiridagi shuncha daqiqa hisobga olinmaydi
+  # --telegram: o'quvchi formasi = ustki kiyim (ko'ylak/jemper) oq, hijob bo'lsa u ham oq
+  student_report_sec: 120   # o'quvchi shuncha kuzatilgach tekshiriladi
+  white_yes: 0.60           # ustki kiyimning oq qismi shundan ko'p - forma bor
+  white_no: 0.25            # shundan kam - forma yo'q; orasi shubhali, botga yuborilmaydi
+  teacher_wait_sec: 300     # o'qituvchiga "beyjik yo'q" deyishdan oldin shuncha kuzatiladi
+  badge_hits: 4           # ko'k tasma shuncha kadrda ko'rinsa - o'qituvchi (beyjikni faqat o'qituvchilar taqadi)
+  zone_teacher: 0.7        # vaqtining shuncha qismini zonada o'tkazgan odam - boshqa belgilarga qaramay o'qituvchi
+  min_box_height: 60        # shundan kichik (juda uzoq) odamlar hisobga olinmaydi, piksel
+  max_box_area: 0.25        # kadrning shuncha qismidan katta ramka - odam emas (parda, eshik), tashlanadi
+  alone_distance: 2.0      # eng yaqin odam o'z ramkasi enidan shuncha marta uzoqda bo'lsa - yolg'iz
+  weights: {zona: 0.45, tik: 0.25, teskari: 0.20, yolgiz: 0.10}  # belgilar og'irligi (zona berilmasa qolganlari bo'yicha)
 
 checker:
   reference_dir: reference  # namunalar: reference/forma, reference/formasiz, reference/beyjik, reference/beyjiksiz
@@ -54,3 +109,13 @@ checker:
 telegram:
   token: ""                 # @BotFather bergan token, masalan "123456:ABC-DEF..."
   chat_id: []               # bo'sh qoldirsangiz bo'ladi: botga /start yozgan chatlar o'zi qo'shiladi
+
+hisobot:                    # roles.py --telegram: qoidabuzarlik maktab hisoboti shaklida yuboriladi
+  tag: "#MudarrisMaktabi"
+  filial: "Qo‘yliq"
+  oquvchi_formasiz:
+    toifa: "H5 - Belgilangan kiyimda emas - 3 · Yengil"
+    izoh: "Kamera kuzatuvi davomida o‘quvchi rasmiy maktab kiyimida emasligi aniqlandi."
+  oqituvchi_formasiz:
+    toifa: "C9 - Xodim belgilangan ish kiyimida emas - 3 · Yengil"
+    izoh: "Kamera kuzatuvi davomida o‘qituvchi belgilangan ish kiyimida emasligi qayd etildi."

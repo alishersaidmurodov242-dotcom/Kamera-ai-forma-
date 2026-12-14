@@ -93,6 +93,7 @@ class Checker:
         self.threshold = float(cfg.get("threshold", 0.5))
         self.color_min = float(cfg.get("shirt_color_min", 0.6))
         self.lanyard_min = float(cfg.get("lanyard_min", 0.10))
+        self.allow_navy = bool(cfg.get("allow_navy", False))  # to'q ko'k nimcha ham forma rangi (o'quvchilar)
         self.device = cfg.get("device", "cpu")
         self.seg_model = seg_model
         name = cfg.get("clip_model", "ViT-B-32")
@@ -199,7 +200,7 @@ class Checker:
             reason = ""
             if attr == "forma":
                 m = mask if mask is not None else np.full(person_bgr.shape[:2], 255, np.uint8)
-                frac = shirt_color_ok_fraction(person_bgr, m)
+                frac = shirt_color_ok_fraction(person_bgr, m, self.allow_navy)
                 detail += f", oq/qora {frac:.0%}"
                 if frac < self.color_min:
                     score = min(score, 0.49 * frac / self.color_min)

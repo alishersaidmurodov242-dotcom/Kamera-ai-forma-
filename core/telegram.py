@@ -45,7 +45,8 @@ class TelegramBot:
         CHATS_FILE.write_text(json.dumps(sorted(self.chats)), encoding="utf-8")
 
     # ---------- ishga tushirish ----------
-    def start(self):
+    def start(self, poll=True):
+        """poll=False - faqat yuborish (bir nechta dastur bitta botni ishlatsa, buyruqlarni faqat bittasi o'qiy oladi)."""
         if not self.enabled:
             print("[telegram] token yozilmagan - xabarlar yuborilmaydi (config.yaml -> telegram.token)")
             return self
@@ -61,7 +62,8 @@ class TelegramBot:
         except requests.RequestException as e:
             print(f"[telegram] internetga ulanib bo'lmadi: {e}")
         threading.Thread(target=self._sender, daemon=True).start()
-        threading.Thread(target=self._poller, daemon=True).start()
+        if poll:
+            threading.Thread(target=self._poller, daemon=True).start()
         return self
 
     def stop(self):
@@ -77,6 +79,15 @@ class TelegramBot:
             ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
             if ok:
                 self._put(("photo", caption, buf.tobytes()))
+
+    def send_photos(self, images, caption: str):
+        """Bir nechta rasm bitta xabarda (albom), izoh birinchi rasm ostida."""
+        if self.enabled:
+            bufs = [b.tobytes() for ok, b in (cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 92]) for im in images) if ok]
+            if len(bufs) == 1:
+                self._put(("photo", caption, bufs[0]))
+            elif bufs:
+                self._put(("album", caption, bufs))
 
     def _put(self, item):
         try:
@@ -108,7 +119,12 @@ class TelegramBot:
             except queue.Empty:
                 continue
             for chat in list(self.chats):
-                if kind == "photo":
+                if kind == "album":
+                    media = [{"type": "photo", "media": f"attach://p{j}"} for j in range(len(data))]
+                    media[0].update(caption=text, parse_mode="HTML")
+                    res = self._call("sendMediaGroup", data={"chat_id": chat, "media": json.dumps(media)},
+                                     files={f"p{j}": (f"odam{j}.jpg", b, "image/jpeg") for j, b in enumerate(data)})
+                elif kind == "photo":
                     res = self._call("sendPhoto", data={"chat_id": chat, "caption": text, "parse_mode": "HTML"},
                                      files={"photo": ("odam.jpg", data, "image/jpeg")})
                 else:
